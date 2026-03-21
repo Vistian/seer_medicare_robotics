@@ -1,0 +1,26 @@
+.DS_Store
+Rplots.pdf
+robotic_run.log
+
+# Generated analysis outputs
+category_time_to_event_outputs/
+sensitivity_outputs/
+Visuals/New Visuals/
+bladder_outlet_interaction_counts.csv
+bladder_outlet_interaction_effects.csv
+bladder_outlet_interaction_ph.rds
+bladder_outlet_timevary_effects.csv
+bladder_outlet_timevary_model.rds
+bladder_outlet_timevary_ph.rds
+interaction_summary.md
+interaction_summary.txt
+interaction_summary_email.txt
+uae_interaction_counts.csv
+uae_interaction_effects.csv
+uae_interaction_ph.rds
+uae_timevary_effects.csv
+uae_timevary_model.rds
+uae_timevary_ph.rds
+
+# External data/query link
+data_queries

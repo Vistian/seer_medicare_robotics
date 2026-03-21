@@ -12,10 +12,15 @@ library(knitr)
 library(kableExtra)
 
 # Data
-prostate <- read.csv("/Users/mcarlisle/Desktop/UCSF/Urology/SEER/output/050825_main_cohort_with_rarp_v1.csv")
-adverse <- read.csv("/Users/mcarlisle/Desktop/UCSF/Urology/SEER/output/101224_patient_adverse_events.csv")
-patient_zip <- read.csv("/Users/mcarlisle/Desktop/UCSF/Urology/SEER/output/052524_patient_zips.csv")
-seer_zip <- read.csv("/Users/mcarlisle/Desktop/UCSF/Urology/SEER/output/052524_zip_census.csv")
+seer_output_dir <- Sys.getenv(
+  "SEER_OUTPUT_DIR",
+  "/Users/mcarlisle/Desktop/UCSF/Urology/Breyer Lab/SEER-Medicare Data/output/"
+)
+
+prostate <- read.csv(file.path(seer_output_dir, "031426_main_cohort_with_rarp_v2.csv"))
+adverse <- read.csv(file.path(seer_output_dir, "101224_patient_adverse_events.csv"))
+patient_zip <- read.csv(file.path(seer_output_dir, "052524_patient_zips.csv"))
+seer_zip <- read.csv(file.path(seer_output_dir, "052524_zip_census.csv"))
 
 # Remove patients from registries with no staging info
 prostate <- prostate %>% filter(!(seer_registry %in% c(61, 62, 63)))
@@ -35,7 +40,15 @@ prostate$first_medicare_nonenrollment_date <- as.Date(paste(prostate$first_medic
 prostate$prostate_cancer_diagnosis_date <- as.Date(paste(prostate$year_of_diagnosis, prostate$month_of_diagnosis_recode, "01", sep="-"), "%Y-%m-%d") # Assumes first day of the month
 
 # Calculate stage
-source("/Users/mcarlisle/Desktop/UCSF/Urology/SEER/analysis/recode_stage_grade.R")
+recode_script_path <- Sys.getenv(
+  "SEER_RECODE_PATH",
+  file.path(seer_output_dir, "recode_stage_grade.R")
+)
+
+patient_cohort <- prostate
+source(recode_script_path)
+prostate <- patient_cohort
+rm(patient_cohort)
 
 # Re-classifies pathological stages as "Unknown" since this would not be known prior to surgery
 prostate$tstage[prostate$tstage == "Pathological stage"] <- "Unknown"
@@ -344,7 +357,7 @@ prostate$hs_education_quartile <- cut(prostate$zpnon,
                                       include.lowest=TRUE, 
                                       labels=c("Q1", "Q2", "Q3", "Q4"))
 
-charlson <- read.csv("/Users/mcarlisle/Desktop/UCSF/Urology/SEER/output/052824_comorbidities.csv", 
+charlson <- read.csv(file.path(seer_output_dir, "052824_comorbidities.csv"), 
                      colClasses = c("claim_start_date" = "Date", "claim_end_date" = "Date"))
 
 # Define the comorbidity identification function
@@ -721,8 +734,109 @@ kable(follow_up_table, format = "simple", align = "lr")
 # Number of patients experiencing a UAE
 uae_count <- sum(prostate$any_adverse_event, na.rm = TRUE)
 
+# Preserve the upstream non-robotic approach coding and derive a 4-level RP approach variable.
+prostate <- prostate %>%
+  mutate(
+    rp_approach = na_if(trimws(as.character(rp_approach)), ""),
+    rp_approach = case_when(
+      robot_assisted_rp == 1 ~ NA_character_,
+      rp_approach %in% c("O", "L", "U") ~ rp_approach,
+      TRUE ~ NA_character_
+    ),
+    surgical_approach = case_when(
+      robot_assisted_rp == 1 ~ "RARP",
+      robot_assisted_rp == 0 & rp_approach == "O" ~ "ORP",
+      robot_assisted_rp == 0 & rp_approach == "L" ~ "LRP",
+      robot_assisted_rp == 0 & rp_approach == "U" ~ "U",
+      TRUE ~ NA_character_
+    ),
+    post_rp_ebrt = case_when(
+      treatment_group == "RP+EBRT" ~ "RP + EBRT",
+      !is.na(treatment_ind_ebrt) & treatment_ind_ebrt == 1 ~ "RP + EBRT",
+      TRUE ~ "RP Only"
+    )
+  )
+
+prostate$rp_approach <- factor(prostate$rp_approach, levels = c("O", "L", "U"))
+prostate$surgical_approach <- factor(prostate$surgical_approach, levels = c("RARP", "ORP", "LRP", "U"))
+
 # Make treatment_group an ordered factor
 prostate$robot_assisted_rp <- factor(prostate$robot_assisted_rp, levels = c(0, 1), labels = c("Non-Robotic RP", "Robotic RP"))
+prostate$post_rp_ebrt <- factor(prostate$post_rp_ebrt, levels = c("RP Only", "RP + EBRT"))
+
+approach_restricted_prostate <- prostate %>%
+  filter(surgical_approach %in% c("RARP", "ORP", "LRP"))
+
+ebrt_excluded_prostate <- prostate %>%
+  filter(post_rp_ebrt == "RP Only")
+
+combined_restricted_prostate <- prostate %>%
+  filter(surgical_approach %in% c("RARP", "ORP", "LRP"), post_rp_ebrt == "RP Only")
+
+analytic_dataset_counts <- data.frame(
+  dataset = c(
+    "Full analytic dataset",
+    "Approach-restricted dataset",
+    "EBRT-excluded dataset",
+    "Combined-restricted dataset"
+  ),
+  patients = c(
+    nrow(prostate),
+    nrow(approach_restricted_prostate),
+    nrow(ebrt_excluded_prostate),
+    nrow(combined_restricted_prostate)
+  ),
+  stringsAsFactors = FALSE
+)
+
+full_analytic_approach_counts <- prostate %>%
+  count(surgical_approach, name = "patients", .drop = FALSE) %>%
+  mutate(
+    patients = ifelse(is.na(patients), 0L, patients),
+    percent = round(100 * patients / nrow(prostate), 1)
+  )
+
+# Summarize denominators and events for the interaction analysis
+bladder_outlet_interaction_counts <- prostate %>%
+  group_by(robot_assisted_rp, post_rp_ebrt) %>%
+  summarise(
+    patients = n(),
+    bladder_outlet_events = sum(bladder_outlet_obstruction_adverse_event, na.rm = TRUE),
+    median_follow_years = round(median(bladder_outlet_obstruction_survival_time_years, na.rm = TRUE), 2),
+    .groups = "drop"
+  )
+
+kable(
+  bladder_outlet_interaction_counts,
+  col.names = c("Surgical Approach", "Post-RP EBRT", "Patients", "BNC Events", "Median Follow-up (yrs)")
+) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  row_spec(0, bold = TRUE)
+
+# Summarize denominators and events for the any-UAE interaction analysis
+uae_interaction_counts <- prostate %>%
+  group_by(robot_assisted_rp, post_rp_ebrt) %>%
+  summarise(
+    patients = n(),
+    uae_events = sum(any_adverse_event, na.rm = TRUE),
+    median_follow_years = round(median(survival_time_years, na.rm = TRUE), 2),
+    .groups = "drop"
+  )
+
+kable(
+  uae_interaction_counts,
+  col.names = c("Surgical Approach", "Post-RP EBRT", "Patients", "Any UAE Events", "Median Follow-up (yrs)")
+) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  row_spec(0, bold = TRUE)
+
+# Binary indicators used for time-varying effects
+prostate <- prostate %>%
+  mutate(
+    robot_binary = as.numeric(robot_assisted_rp == "Robotic RP"),
+    ebrt_binary = as.numeric(post_rp_ebrt == "RP + EBRT"),
+    robot_ebrt_interaction = robot_binary * ebrt_binary
+  )
 
 # Define survival object
 surv_obj <- Surv(time = prostate$survival_time_years, event = prostate$any_adverse_event)
@@ -733,7 +847,7 @@ line_types <- c("solid", "solid", "solid", "solid", "solid", "dotdash")
 colors <- c("#E41A1C", "navy", "#377EB8", "gold", "lightblue", "darkgrey")  
 
 # Function to prepare kaplan-meier plot with specific formatting 
-create_km_plot <- function(km_fit, data, line_types, colors, ...) {
+create_km_plot <- function(km_fit, data, line_types, colors, break_y_by = 0.1, ...) {
   km_plot <- ggsurvplot(
     km_fit,
     data = data,
@@ -745,8 +859,7 @@ create_km_plot <- function(km_fit, data, line_types, colors, ...) {
     palette = colors,
     linetype = line_types,  # Assign line types to strata
     ggtheme = theme_bw() + 
-      theme(plot.title = element_text(hjust = 0.5),
-            panel.grid.major.x = element_blank(),  
+      theme(panel.grid.major.x = element_blank(),  
             panel.grid.minor.x = element_blank(),
             panel.grid.major.y = element_blank(),
             panel.grid.minor.y = element_blank(),
@@ -754,6 +867,7 @@ create_km_plot <- function(km_fit, data, line_types, colors, ...) {
             axis.line = element_line(colour = "black", size = 0.3),  # Add x and y axis lines
             axis.line.x.top = element_blank(),  # Remove top axis line
             axis.line.y.right = element_blank(),  # Remove right axis line
+            plot.title = element_text(size = 10, face = "bold", margin = margin(b = 8)),
             axis.title = element_text(size = 11, face = "bold"),
             axis.text = element_text(size = 11),
             legend.title = element_blank(),
@@ -763,12 +877,12 @@ create_km_plot <- function(km_fit, data, line_types, colors, ...) {
     ylab = "Probability of Urinary Adverse Event",
     axes.offset = TRUE,
     legend.title = "Treatment Group",
-    legend = "right",
+    legend = "bottom",
     legend.labs = c("Non-Robotic RP", "Robotic RP"),
-    break.time.by = 1,  # Display number at risk every 2 years
-    break.y.by = 0.1,
-    risk.table.height = 0.3,
-    fontsize = 3.5,
+    break.time.by = 2,
+    break.y.by = break_y_by,
+    risk.table.height = 0.25,
+    fontsize = 3.0,
     tables.theme = theme_minimal() + theme(
       panel.grid.major = element_blank(),
       panel.grid.minor = element_blank(),
@@ -787,9 +901,65 @@ create_km_plot <- function(km_fit, data, line_types, colors, ...) {
   
   # Adjust the "Number at Risk" table
   km_plot$table$theme$axis.text.y$colour <- "black"
-  km_plot$table <- km_plot$table + theme(plot.title = element_text(size = 11))
+  km_plot$table$theme$plot.title$size <- 11
+  km_plot$table$theme$axis.text.x$size <- 8
+  km_plot$table$theme$axis.text.y$size <- 8
   
   return(km_plot)
+}
+
+compute_km_ylim <- function(km_fit, upper_cap = 0.5) {
+  max_incidence <- max(1 - km_fit$surv, na.rm = TRUE)
+  upper_bound <- max(0.05, ceiling((max_incidence + 0.02) * 20) / 20)
+  c(0, min(upper_bound, upper_cap))
+}
+
+compute_km_break_y <- function(y_limits) {
+  ymax <- y_limits[2]
+  if (ymax <= 0.05) {
+    return(0.01)
+  }
+  if (ymax <= 0.10) {
+    return(0.02)
+  }
+  if (ymax <= 0.20) {
+    return(0.05)
+  }
+  0.10
+}
+
+extract_km_timepoint_estimates <- function(km_fit, time_years = 5) {
+  km_summary <- summary(km_fit, times = time_years, extend = TRUE)
+  if (length(km_summary$time) == 0) {
+    return(data.frame(
+      robot_assisted_rp = character(),
+      km_time_years = numeric(),
+      km_incidence_pct = numeric(),
+      km_ci_low_pct = numeric(),
+      km_ci_high_pct = numeric(),
+      stringsAsFactors = FALSE
+    ))
+  }
+  
+  data.frame(
+    robot_assisted_rp = gsub("^robot_assisted_rp=", "", as.character(km_summary$strata)),
+    km_time_years = km_summary$time,
+    km_incidence_pct = round(100 * (1 - km_summary$surv), 1),
+    km_ci_low_pct = round(100 * (1 - km_summary$upper), 1),
+    km_ci_high_pct = round(100 * (1 - km_summary$lower), 1),
+    stringsAsFactors = FALSE
+  )
+}
+
+format_ci_text <- function(estimate, lower, upper, digits = 1) {
+  if (any(is.na(c(estimate, lower, upper)))) {
+    return("NA")
+  }
+  paste0(
+    formatC(estimate, format = "f", digits = digits), " (",
+    formatC(lower, format = "f", digits = digits), "-",
+    formatC(upper, format = "f", digits = digits), ")"
+  )
 }
 
 create_km_plot(km_fit, prostate, line_types, colors, risk.table = TRUE, xlim = c(0, 9), ylim = c(0, 0.5), title = "UAE - Cumulative Incidence")
@@ -812,7 +982,12 @@ prostate <- prostate %>%
 
 # --- NEW ANALYSIS: Procedure-Level Outcomes ---
 # Source the new analysis file
-source("/Users/mcarlisle/Desktop/UCSF/Urology/SEER/Robot/Research Assistant Files/procedure_analysis.R")
+procedure_analysis_path <- Sys.getenv(
+  "PROCEDURE_ANALYSIS_PATH",
+  file.path(getwd(), "procedure_analysis.R")
+)
+
+source(procedure_analysis_path)
 
 # Run the procedure-level analysis function
 procedure_level_table <- run_procedure_level_analysis(prostate, filtered_adverse, no_event_reference_date)
@@ -868,6 +1043,347 @@ cox_table <- cox_table %>%
 # Print the table
 cox_table
 
+log_time_transform <- function(x, t, ...) {
+  x * log(pmax(t, 0.25))
+}
+
+compute_timevary_effects <- function(model, times_years) {
+  beta <- stats::coef(model)
+  vcov_mat <- stats::vcov(model)
+  effect_rows <- list()
+  row_index <- 1
+  for (t_years in times_years) {
+    log_t <- log(pmax(t_years, 0.25))
+    contrasts <- list(
+      list(
+        label = "Robotic vs Non-Robotic | EBRT-",
+        weights = c(
+          robot_binary = 1,
+          "tt(robot_binary)" = log_t
+        )
+      ),
+      list(
+        label = "Robotic vs Non-Robotic | EBRT+",
+        weights = c(
+          robot_binary = 1,
+          robot_ebrt_interaction = 1,
+          "tt(robot_binary)" = log_t,
+          "tt(robot_ebrt_interaction)" = log_t
+        )
+      ),
+      list(
+        label = "EBRT+ vs EBRT- | Non-Robotic",
+        weights = c(
+          ebrt_binary = 1,
+          "tt(ebrt_binary)" = log_t
+        )
+      ),
+      list(
+        label = "EBRT+ vs EBRT- | Robotic",
+        weights = c(
+          ebrt_binary = 1,
+          robot_ebrt_interaction = 1,
+          "tt(ebrt_binary)" = log_t,
+          "tt(robot_ebrt_interaction)" = log_t
+        )
+      )
+    )
+    for (contrast in contrasts) {
+      L <- rep(0, length(beta))
+      names(L) <- names(beta)
+      for (nm in names(contrast$weights)) {
+        if (nm %in% names(L)) {
+          L[nm] <- contrast$weights[[nm]]
+        }
+      }
+      est <- sum(L * beta)
+      se <- sqrt(as.numeric(t(L) %*% vcov_mat %*% L))
+      hr <- exp(est)
+      ci_low <- exp(est - 1.96 * se)
+      ci_high <- exp(est + 1.96 * se)
+      p_val <- 2 * stats::pnorm(-abs(est / se))
+      effect_rows[[row_index]] <- data.frame(
+        time_years = t_years,
+        comparison = contrast$label,
+        HR = hr,
+        CI_low = ci_low,
+        CI_high = ci_high,
+        p_value = p_val,
+        stringsAsFactors = FALSE
+      )
+      row_index <- row_index + 1
+    }
+  }
+  dplyr::bind_rows(effect_rows)
+}
+
+# --- Interaction Analysis (Any UAE): Surgical Approach × Post-RP EBRT ---
+uae_interaction_model <- coxph(
+  Surv(
+    survival_time_years,
+    any_adverse_event
+  ) ~ robot_assisted_rp * post_rp_ebrt +
+    age_at_treatment +
+    race_recode +
+    household_income_quartile +
+    year_of_treatment +
+    tstage +
+    grade +
+    baseline_adverse_event +
+    Charlson_category,
+  data = prostate
+)
+
+uae_interaction_table <- tbl_regression(
+  uae_interaction_model,
+  exponentiate = TRUE,
+  label = list(
+    robot_assisted_rp ~ "Surgical Approach",
+    post_rp_ebrt ~ "Post-RP EBRT",
+    age_at_treatment ~ "Age at Treatment",
+    race_recode ~ "Race",
+    household_income_quartile ~ "Household Income (Quartile)",
+    year_of_treatment ~ "Year of Treatment",
+    tstage ~ "Tumor Stage",
+    grade ~ "WHO Grade",
+    baseline_adverse_event ~ "Baseline UAE",
+    Charlson_category ~ "Charlson Category"
+  )
+) %>%
+  bold_labels() %>%
+  bold_p()
+
+uae_interaction_table
+
+uae_interaction_effects <- broom::tidy(
+  uae_interaction_model,
+  exponentiate = TRUE,
+  conf.int = TRUE
+) %>%
+  filter(term %in% c(
+    "robot_assisted_rpRobotic RP",
+    "post_rp_ebrtRP + EBRT",
+    "robot_assisted_rpRobotic RP:post_rp_ebrtRP + EBRT"
+  )) %>%
+  mutate(
+    Parameter = dplyr::recode(
+      term,
+      "robot_assisted_rpRobotic RP" = "Robotic vs Non-Robotic RP",
+      "post_rp_ebrtRP + EBRT" = "Post-RP EBRT vs None",
+      "robot_assisted_rpRobotic RP:post_rp_ebrtRP + EBRT" = "Interaction (Robotic × EBRT)"
+    ),
+    HR = round(estimate, 2),
+    `95% CI` = paste0(round(conf.low, 2), "-", round(conf.high, 2)),
+    `p-value` = ifelse(p.value < 0.001, "<0.001", format(round(p.value, 3), nsmall = 3))
+  ) %>%
+  select(Parameter, HR, `95% CI`, `p-value`)
+
+kable(
+  uae_interaction_effects,
+  align = c("l", "r", "c", "c")
+) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  row_spec(0, bold = TRUE)
+
+uae_interaction_ph <- cox.zph(uae_interaction_model)
+uae_interaction_ph
+
+uae_interaction_power_dataset <- prostate %>%
+  transmute(
+    time = survival_time_years,
+    status = any_adverse_event,
+    robot = as.integer(robot_assisted_rp == "Robotic RP"),
+    ebrt = as.integer(post_rp_ebrt == "RP + EBRT"),
+    interaction = robot * ebrt
+  ) %>%
+  tidyr::drop_na()
+
+if (!requireNamespace("powerSurvEpi", quietly = TRUE)) {
+  message("Install the `powerSurvEpi` package to quantify power for the interaction term using `powerEpiInt`.")
+}
+
+uae_timevary_model <- coxph(
+  Surv(
+    survival_time_years,
+    any_adverse_event
+  ) ~ robot_binary + ebrt_binary + robot_ebrt_interaction +
+    age_at_treatment +
+    race_recode +
+    household_income_quartile +
+    year_of_treatment +
+    tstage +
+    grade +
+    baseline_adverse_event +
+    Charlson_category +
+    tt(robot_binary) + tt(ebrt_binary) + tt(robot_ebrt_interaction) + tt(baseline_adverse_event),
+  data = prostate,
+  tt = log_time_transform
+)
+
+uae_timevary_ph <- tryCatch(
+  {
+    cox.zph(uae_timevary_model)
+  },
+  error = function(e) {
+    message("Schoenfeld residual tests are unavailable for models with tt() terms; interpret proportional hazards via the specified time-varying coefficients.")
+    NULL
+  }
+)
+
+uae_timevary_effects <- compute_timevary_effects(
+  uae_timevary_model,
+  times_years = c(1, 3, 5)
+)
+
+uae_timevary_effects <- uae_timevary_effects %>%
+  mutate(
+    HR = round(HR, 2),
+    CI = paste0(round(CI_low, 2), "-", round(CI_high, 2)),
+    `p-value` = ifelse(p_value < 0.001, "<0.001", format(round(p_value, 3), nsmall = 3))
+  ) %>%
+  select(time_years, comparison, HR, CI, `p-value`)
+
+kable(
+  uae_timevary_effects,
+  col.names = c("Years", "Comparison", "HR", "95% CI", "p-value"),
+  align = c("c", "l", "r", "c", "c")
+) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  row_spec(0, bold = TRUE)
+
+# --- Interaction Analysis (BNC): Surgical Approach × Post-RP EBRT ---
+bladder_outlet_interaction_model <- coxph(
+  Surv(
+    bladder_outlet_obstruction_survival_time_years,
+    bladder_outlet_obstruction_adverse_event
+  ) ~ robot_assisted_rp * post_rp_ebrt +
+    age_at_treatment +
+    race_recode +
+    household_income_quartile +
+    year_of_treatment +
+    tstage +
+    grade +
+    baseline_adverse_event +
+    Charlson_category,
+  data = prostate
+)
+
+bladder_outlet_interaction_table <- tbl_regression(
+  bladder_outlet_interaction_model,
+  exponentiate = TRUE,
+  label = list(
+    robot_assisted_rp ~ "Surgical Approach",
+    post_rp_ebrt ~ "Post-RP EBRT",
+    age_at_treatment ~ "Age at Treatment",
+    race_recode ~ "Race",
+    household_income_quartile ~ "Household Income (Quartile)",
+    year_of_treatment ~ "Year of Treatment",
+    tstage ~ "Tumor Stage",
+    grade ~ "WHO Grade",
+    baseline_adverse_event ~ "Baseline UAE",
+    Charlson_category ~ "Charlson Category"
+  )
+) %>%
+  bold_labels() %>%
+  bold_p()
+
+bladder_outlet_interaction_table
+
+bladder_outlet_interaction_effects <- broom::tidy(
+  bladder_outlet_interaction_model,
+  exponentiate = TRUE,
+  conf.int = TRUE
+) %>%
+  filter(term %in% c(
+    "robot_assisted_rpRobotic RP",
+    "post_rp_ebrtRP + EBRT",
+    "robot_assisted_rpRobotic RP:post_rp_ebrtRP + EBRT"
+  )) %>%
+  mutate(
+    Parameter = dplyr::recode(
+      term,
+      "robot_assisted_rpRobotic RP" = "Robotic vs Non-Robotic RP",
+      "post_rp_ebrtRP + EBRT" = "Post-RP EBRT vs None",
+      "robot_assisted_rpRobotic RP:post_rp_ebrtRP + EBRT" = "Interaction (Robotic × EBRT)"
+    ),
+    HR = round(estimate, 2),
+    `95% CI` = paste0(round(conf.low, 2), "-", round(conf.high, 2)),
+    `p-value` = ifelse(p.value < 0.001, "<0.001", format(round(p.value, 3), nsmall = 3))
+  ) %>%
+  select(Parameter, HR, `95% CI`, `p-value`)
+
+kable(
+  bladder_outlet_interaction_effects,
+  align = c("l", "r", "c", "c")
+) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  row_spec(0, bold = TRUE)
+
+bladder_outlet_interaction_ph <- cox.zph(bladder_outlet_interaction_model)
+bladder_outlet_interaction_ph
+
+interaction_power_dataset <- prostate %>%
+  transmute(
+    time = bladder_outlet_obstruction_survival_time_years,
+    status = bladder_outlet_obstruction_adverse_event,
+    robot = as.integer(robot_assisted_rp == "Robotic RP"),
+    ebrt = as.integer(post_rp_ebrt == "RP + EBRT"),
+    interaction = robot * ebrt
+  ) %>%
+  tidyr::drop_na()
+
+if (!requireNamespace("powerSurvEpi", quietly = TRUE)) {
+  message("Install the `powerSurvEpi` package to quantify power for the interaction term using `powerEpiInt`.")
+}
+
+bladder_outlet_timevary_model <- coxph(
+  Surv(
+    bladder_outlet_obstruction_survival_time_years,
+    bladder_outlet_obstruction_adverse_event
+  ) ~ robot_binary + ebrt_binary + robot_ebrt_interaction +
+    age_at_treatment +
+    race_recode +
+    household_income_quartile +
+    year_of_treatment +
+    tstage +
+    grade +
+    baseline_adverse_event +
+    Charlson_category +
+    tt(robot_binary) + tt(ebrt_binary) + tt(robot_ebrt_interaction) + tt(baseline_adverse_event),
+  data = prostate,
+  tt = log_time_transform
+)
+
+bladder_outlet_timevary_ph <- tryCatch(
+  {
+    cox.zph(bladder_outlet_timevary_model)
+  },
+  error = function(e) {
+    message("Schoenfeld residual tests are unavailable for models with tt() terms; interpret proportional hazards via the specified time-varying coefficients.")
+    NULL
+  }
+)
+
+bladder_outlet_timevary_effects <- compute_timevary_effects(
+  bladder_outlet_timevary_model,
+  times_years = c(1, 3, 5)
+)
+
+bladder_outlet_timevary_effects <- bladder_outlet_timevary_effects %>%
+  mutate(
+    HR = round(HR, 2),
+    CI = paste0(round(CI_low, 2), "-", round(CI_high, 2)),
+    `p-value` = ifelse(p_value < 0.001, "<0.001", format(round(p_value, 3), nsmall = 3))
+  ) %>%
+  select(time_years, comparison, HR, CI, `p-value`)
+
+kable(
+  bladder_outlet_timevary_effects,
+  col.names = c("Years", "Comparison", "HR", "95% CI", "p-value"),
+  align = c("c", "l", "r", "c", "c")
+) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  row_spec(0, bold = TRUE)
 # Create a function to run Cox models for each category
 run_uae_category_model <- function(category) {
   # Count events to check if modeling is feasible
@@ -879,6 +1395,7 @@ run_uae_category_model <- function(category) {
     formula_str <- paste0("Surv(", category, "_survival_time_years, ", 
                           category, "_adverse_event) ~ robot_assisted_rp + ",
                           "age_at_treatment + Charlson_category")
+    model_type <- "simplified"
     
     # Log the simplified model usage
     message(paste0("Using simplified model for ", category, " with only ", 
@@ -891,6 +1408,7 @@ run_uae_category_model <- function(category) {
                           "hs_education_quartile + household_income_quartile + ",
                           "year_of_treatment + tstage + ",
                           "grade + baseline_adverse_event + Charlson_category")
+    model_type <- "full"
     
     # Note: removed seer_registry which has many levels and likely causes convergence issues
   }
@@ -924,7 +1442,13 @@ run_uae_category_model <- function(category) {
   })
   
   # Return both the table and the coefficient data
-  return(list(table = tbl, coef = coef_data, model = model))
+  return(list(
+    table = tbl,
+    coef = coef_data,
+    model = model,
+    model_type = model_type,
+    event_count = event_count
+  ))
 }
 
 # Run models for all categories
@@ -933,59 +1457,478 @@ for (category in names(uae_categories)) {
   category_results[[category]] <- run_uae_category_model(category)
 }
 
-# STEP 5: Create forest plot of hazard ratios
-library(forestplot)  # If not already loaded
-
-# Prepare data for forest plot
-forest_data <- do.call(rbind, lapply(names(category_results), function(cat) {
-  res <- category_results[[cat]]$coef
-  data.frame(
-    category = category_labels[cat],
-    hr = res$estimate,
-    lower = res$conf.low,
-    upper = res$conf.high,
-    p = res$p.value,
-    events = sum(prostate[[paste0(cat, "_adverse_event")]], na.rm = TRUE),
+build_category_time_to_event_summary <- function(category) {
+  event_var <- paste0(category, "_adverse_event")
+  time_var <- paste0(category, "_survival_time_years")
+  category_formula <- as.formula(
+    paste0("Surv(", time_var, ", ", event_var, ") ~ robot_assisted_rp")
+  )
+  
+  km_fit <- survfit(category_formula, data = prostate)
+  km_fit$call$formula <- category_formula
+  km_5_year <- extract_km_timepoint_estimates(km_fit, time_years = 5)
+  km_9_year <- extract_km_timepoint_estimates(km_fit, time_years = 9)
+  
+  arm_summary <- prostate %>%
+    group_by(robot_assisted_rp) %>%
+    summarise(
+      patients = n(),
+      events = sum(.data[[event_var]], na.rm = TRUE),
+      crude_incidence_pct = round(100 * events / patients, 1),
+      median_follow_years = round(median(.data[[time_var]], na.rm = TRUE), 2),
+      .groups = "drop"
+    ) %>%
+    left_join(
+      km_5_year %>%
+        rename(
+          km_5_years = km_time_years,
+          km_5_incidence_pct = km_incidence_pct,
+          km_5_ci_low_pct = km_ci_low_pct,
+          km_5_ci_high_pct = km_ci_high_pct
+        ),
+      by = "robot_assisted_rp"
+    ) %>%
+    left_join(
+      km_9_year %>%
+        rename(
+          km_9_years = km_time_years,
+          km_9_incidence_pct = km_incidence_pct,
+          km_9_ci_low_pct = km_ci_low_pct,
+          km_9_ci_high_pct = km_ci_high_pct
+        ),
+      by = "robot_assisted_rp"
+    )
+  
+  non_robotic_row <- arm_summary %>% filter(robot_assisted_rp == "Non-Robotic RP")
+  robotic_row <- arm_summary %>% filter(robot_assisted_rp == "Robotic RP")
+  category_model_result <- category_results[[category]]
+  coef_row <- if (!is.null(category_model_result)) category_model_result$coef else NULL
+  model_type <- if (!is.null(category_model_result)) category_model_result$model_type else "failed"
+  
+  summary_row <- data.frame(
+    Category = category_labels[[category]],
+    `Non-Robotic Events / N` = if (nrow(non_robotic_row) == 1) {
+      paste0(non_robotic_row$events, " / ", non_robotic_row$patients)
+    } else {
+      "NA"
+    },
+    `Robotic Events / N` = if (nrow(robotic_row) == 1) {
+      paste0(robotic_row$events, " / ", robotic_row$patients)
+    } else {
+      "NA"
+    },
+    `Non-Robotic Crude (%)` = if (nrow(non_robotic_row) == 1) non_robotic_row$crude_incidence_pct else NA_real_,
+    `Robotic Crude (%)` = if (nrow(robotic_row) == 1) robotic_row$crude_incidence_pct else NA_real_,
+    `Non-Robotic 5-Year KM (%)` = if (nrow(non_robotic_row) == 1) {
+      format_ci_text(non_robotic_row$km_5_incidence_pct, non_robotic_row$km_5_ci_low_pct, non_robotic_row$km_5_ci_high_pct)
+    } else {
+      "NA"
+    },
+    `Robotic 5-Year KM (%)` = if (nrow(robotic_row) == 1) {
+      format_ci_text(robotic_row$km_5_incidence_pct, robotic_row$km_5_ci_low_pct, robotic_row$km_5_ci_high_pct)
+    } else {
+      "NA"
+    },
+    `Non-Robotic 9-Year KM (%)` = if (nrow(non_robotic_row) == 1) {
+      format_ci_text(non_robotic_row$km_9_incidence_pct, non_robotic_row$km_9_ci_low_pct, non_robotic_row$km_9_ci_high_pct)
+    } else {
+      "NA"
+    },
+    `Robotic 9-Year KM (%)` = if (nrow(robotic_row) == 1) {
+      format_ci_text(robotic_row$km_9_incidence_pct, robotic_row$km_9_ci_low_pct, robotic_row$km_9_ci_high_pct)
+    } else {
+      "NA"
+    },
+    `Median Follow-up (Years)` = round(median(prostate[[time_var]], na.rm = TRUE), 2),
+    `Adjusted HR (95% CI)` = if (!is.null(coef_row) && nrow(coef_row) > 0) {
+      paste0(
+        round(coef_row$estimate, 2), " (",
+        round(coef_row$conf.low, 2), "-",
+        round(coef_row$conf.high, 2), ")"
+      )
+    } else {
+      "Model did not converge"
+    },
+    `p-value` = if (!is.null(coef_row) && nrow(coef_row) > 0) {
+      ifelse(
+        coef_row$p.value < 0.001,
+        "<0.001",
+        format(round(coef_row$p.value, 3), nsmall = 3)
+      )
+    } else {
+      "NA"
+    },
+    `Model Type` = model_type,
+    check.names = FALSE,
     stringsAsFactors = FALSE
   )
-}))
+  
+  list(summary = summary_row, km_fit = km_fit)
+}
 
-# Add composite outcome
-composite_res <- broom::tidy(cox_model, conf.int = TRUE, exponentiate = TRUE) %>%
-  filter(term == "robot_assisted_rpRobotic RP")
-forest_data <- rbind(
+has_variation <- function(x) {
+  length(unique(x[!is.na(x)])) > 1
+}
+
+prepare_sensitivity_dataset <- function(dataset) {
+  dataset %>%
+    mutate(
+      robot_assisted_rp = droplevels(robot_assisted_rp),
+      treatment_group = droplevels(as.factor(treatment_group)),
+      race_recode = droplevels(as.factor(race_recode)),
+      household_income_quartile = droplevels(as.factor(household_income_quartile)),
+      hs_education_quartile = droplevels(as.factor(hs_education_quartile)),
+      year_of_treatment = droplevels(as.factor(year_of_treatment)),
+      tstage = droplevels(as.factor(tstage)),
+      grade = droplevels(as.factor(grade)),
+      Charlson_category = droplevels(as.factor(Charlson_category))
+    )
+}
+
+build_estimable_formula <- function(time_var, event_var, terms, data) {
+  estimable_terms <- terms[vapply(terms, function(term) {
+    term %in% names(data) && has_variation(data[[term]])
+  }, logical(1))]
+
+  list(
+    formula = as.formula(
+      paste0("Surv(", time_var, ", ", event_var, ") ~ ", paste(estimable_terms, collapse = " + "))
+    ),
+    dropped_terms = setdiff(terms, estimable_terms)
+  )
+}
+
+extract_robot_effect <- function(model) {
+  broom::tidy(model, conf.int = TRUE, exponentiate = TRUE) %>%
+    filter(term == "robot_assisted_rpRobotic RP") %>%
+    slice(1)
+}
+
+run_primary_sensitivity_analysis <- function(dataset_name, dataset) {
+  model_terms <- c(
+    "robot_assisted_rp",
+    "treatment_group",
+    "age_at_treatment",
+    "race_recode",
+    "household_income_quartile",
+    "year_of_treatment",
+    "tstage",
+    "grade",
+    "baseline_adverse_event",
+    "Charlson_category"
+  )
+
+  dataset <- prepare_sensitivity_dataset(dataset)
+  formula_info <- build_estimable_formula("survival_time_years", "any_adverse_event", model_terms, dataset)
+
+  model <- coxph(formula_info$formula, data = dataset)
+  robot_effect <- extract_robot_effect(model)
+
   data.frame(
-    category = "Any Urinary Adverse Event",
-    hr = composite_res$estimate,
-    lower = composite_res$conf.low,
-    upper = composite_res$conf.high,
-    p = composite_res$p.value,
-    events = sum(prostate$any_adverse_event, na.rm = TRUE),
+    cohort = dataset_name,
+    patients = nrow(dataset),
+    events = sum(dataset$any_adverse_event, na.rm = TRUE),
+    dropped_terms = if (length(formula_info$dropped_terms) == 0) "" else paste(formula_info$dropped_terms, collapse = ";"),
+    HR = robot_effect$estimate,
+    CI_low = robot_effect$conf.low,
+    CI_high = robot_effect$conf.high,
+    p_value = robot_effect$p.value,
     stringsAsFactors = FALSE
-  ),
-  forest_data
+  )
+}
+
+run_category_sensitivity_analysis <- function(dataset_name, dataset, category) {
+  event_var <- paste0(category, "_adverse_event")
+  time_var <- paste0(category, "_survival_time_years")
+  event_count <- sum(dataset[[event_var]], na.rm = TRUE)
+
+  if (event_count < 50) {
+    model_terms <- c("robot_assisted_rp", "age_at_treatment", "Charlson_category")
+    model_type <- "simplified"
+  } else {
+    model_terms <- c(
+      "robot_assisted_rp",
+      "treatment_group",
+      "age_at_treatment",
+      "race_recode",
+      "hs_education_quartile",
+      "household_income_quartile",
+      "year_of_treatment",
+      "tstage",
+      "grade",
+      "baseline_adverse_event",
+      "Charlson_category"
+    )
+    model_type <- "full"
+  }
+
+  dataset <- prepare_sensitivity_dataset(dataset)
+  formula_info <- build_estimable_formula(time_var, event_var, model_terms, dataset)
+
+  model <- tryCatch(
+    coxph(formula_info$formula, data = dataset),
+    error = function(e) NULL
+  )
+
+  if (is.null(model)) {
+    return(data.frame(
+      cohort = dataset_name,
+      category = category_labels[category],
+      patients = nrow(dataset),
+      events = event_count,
+      model_type = model_type,
+      dropped_terms = if (length(formula_info$dropped_terms) == 0) "" else paste(formula_info$dropped_terms, collapse = ";"),
+      HR = NA_real_,
+      CI_low = NA_real_,
+      CI_high = NA_real_,
+      p_value = NA_real_,
+      stringsAsFactors = FALSE
+    ))
+  }
+
+  robot_effect <- extract_robot_effect(model)
+
+  data.frame(
+    cohort = dataset_name,
+    category = category_labels[category],
+    patients = nrow(dataset),
+    events = event_count,
+    model_type = model_type,
+    dropped_terms = if (length(formula_info$dropped_terms) == 0) "" else paste(formula_info$dropped_terms, collapse = ";"),
+    HR = robot_effect$estimate,
+    CI_low = robot_effect$conf.low,
+    CI_high = robot_effect$conf.high,
+    p_value = robot_effect$p.value,
+    stringsAsFactors = FALSE
+  )
+}
+
+sensitivity_datasets <- list(
+  full_analytic = prostate,
+  approach_restricted = approach_restricted_prostate,
+  ebrt_excluded = ebrt_excluded_prostate,
+  combined_restricted = combined_restricted_prostate
 )
 
-# Create the forest plot
-forestplot(
-  labeltext = c(forest_data$category),
-  mean = forest_data$hr,
-  lower = forest_data$lower,
-  upper = forest_data$upper,
-  is.summary = c(TRUE, rep(FALSE, nrow(forest_data)-1)),
-  xlog = TRUE,
-  clip = c(0.1, 2.5),
-  boxsize = 0.2,
-  lineheight = unit(8, "mm"),
-  title = "Adjusted Hazard Ratios for Urinary Adverse Events\nRobotic vs. Non-Robotic Approach",
-  xticks = c(0.25, 0.5, 0.75, 1, 1.5, 2),
-  grid = TRUE,
-  graphwidth = unit(80, "mm"),
-  txt_gp = fpTxtGp(
-    ticks = gpar(cex = 0.9),
-    xlab = gpar(cex = 0.9),
-    title = gpar(cex = 1.1)
+sensitivity_primary_results <- dplyr::bind_rows(
+  lapply(names(sensitivity_datasets), function(dataset_name) {
+    run_primary_sensitivity_analysis(dataset_name, sensitivity_datasets[[dataset_name]])
+  })
+)
+
+sensitivity_category_results <- dplyr::bind_rows(
+  lapply(names(sensitivity_datasets), function(dataset_name) {
+    dplyr::bind_rows(
+      lapply(names(uae_categories), function(category) {
+        run_category_sensitivity_analysis(dataset_name, sensitivity_datasets[[dataset_name]], category)
+      })
+    )
+  })
+)
+
+sensitivity_output_dir <- file.path(getwd(), "sensitivity_outputs")
+dir.create(sensitivity_output_dir, showWarnings = FALSE, recursive = TRUE)
+
+write.csv(
+  analytic_dataset_counts,
+  file.path(sensitivity_output_dir, "sensitivity_dataset_counts.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  full_analytic_approach_counts,
+  file.path(sensitivity_output_dir, "full_analytic_approach_counts.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  sensitivity_primary_results,
+  file.path(sensitivity_output_dir, "sensitivity_primary_results.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  sensitivity_category_results,
+  file.path(sensitivity_output_dir, "sensitivity_category_results.csv"),
+  row.names = FALSE
+)
+
+manuscript_sensitivity_table <- sensitivity_primary_results %>%
+  mutate(
+    Cohort = dplyr::recode(
+      cohort,
+      full_analytic = "Full cohort",
+      approach_restricted = "Excluding U",
+      ebrt_excluded = "Excluding EBRT",
+      combined_restricted = "Excluding both U and EBRT"
+    )
+  ) %>%
+  select(Cohort, N = patients, Events = events, `Adjusted HR` = HR, `95% CI lower` = CI_low, `95% CI upper` = CI_high)
+
+supplementary_approach_table <- full_analytic_approach_counts %>%
+  mutate(
+    Cohort = "Full cohort",
+    `Surgical approach` = as.character(surgical_approach)
+  ) %>%
+  select(Cohort, `Surgical approach`, Count = patients, Percent = percent)
+
+write.csv(
+  manuscript_sensitivity_table,
+  file.path(sensitivity_output_dir, "manuscript_sensitivity_table.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  supplementary_approach_table,
+  file.path(sensitivity_output_dir, "supplementary_full_cohort_approach_table.csv"),
+  row.names = FALSE
+)
+
+gt::gt(manuscript_sensitivity_table) %>%
+  gt::fmt_number(columns = c(`Adjusted HR`, `95% CI lower`, `95% CI upper`), decimals = 3) %>%
+  gt::tab_header(title = "Sensitivity Analysis of Robotic vs Non-Robotic RP") %>%
+  gt::gtsave(file.path(sensitivity_output_dir, "manuscript_sensitivity_table.html"))
+
+gt::gt(supplementary_approach_table) %>%
+  gt::fmt_number(columns = c(Percent), decimals = 1) %>%
+  gt::tab_header(title = "Full-Cohort Surgical Approach Composition") %>%
+  gt::gtsave(file.path(sensitivity_output_dir, "supplementary_full_cohort_approach_table.html"))
+
+approach_restricted_surv_obj <- Surv(
+  time = approach_restricted_prostate$survival_time_years,
+  event = approach_restricted_prostate$any_adverse_event
+)
+approach_restricted_km_fit <- survfit(
+  approach_restricted_surv_obj ~ robot_assisted_rp,
+  data = approach_restricted_prostate
+)
+approach_restricted_km_plot <- create_km_plot(
+  approach_restricted_km_fit,
+  approach_restricted_prostate,
+  line_types,
+  colors,
+  risk.table = TRUE,
+  xlim = c(0, 9),
+  ylim = c(0, 0.5),
+  title = "UAE - Cumulative Incidence"
+)
+approach_restricted_km_figure <- survminer::arrange_ggsurvplots(
+  list(approach_restricted_km_plot),
+  print = FALSE
+)
+ggplot2::ggsave(
+  filename = file.path(sensitivity_output_dir, "approach_restricted_km_plot.png"),
+  plot = approach_restricted_km_figure,
+  width = 11,
+  height = 7,
+  dpi = 300
+)
+
+## STEP 5: Create a clearer forest plot of hazard ratios (ggplot2)
+## Rationale: forestplot::forestplot can misalign labels/values. A ggplot lollipop
+## forest ensures the outcome labels, points, and CIs are directly associated and readable.
+
+library(ggplot2)
+library(scales)
+
+# Manuscript-specific forest plot using the exact adjusted hazard ratios provided by the user.
+forest_data <- data.frame(
+  category = c(
+    "Any Urinary Adverse Event",
+    "Bladder Perforation",
+    "Spasm/Cystitis/Hematuria",
+    "Urinary Fistula",
+    "Urinary Incontinence",
+    "Bladder Outlet Obstruction",
+    "Ureteral Obstruction"
+  ),
+  hr = c(0.50, 0.27, 1.03, 0.23, 0.97, 0.28, 0.60),
+  lower = c(0.45, 0.05, 0.77, 0.08, 0.75, 0.24, 0.43),
+  upper = c(0.57, 1.62, 1.36, 0.64, 1.26, 0.33, 0.85),
+  is_overall = c(TRUE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE),
+  y_position = c(8, 6, 5, 4, 3, 2, 1),
+  stringsAsFactors = FALSE
+)
+
+forest_data$plot_lower <- pmax(forest_data$lower, 0.1)
+forest_data$hr_label <- sprintf("%.2f (%.2f-%.2f)", forest_data$hr, forest_data$lower, forest_data$upper)
+
+forest_plot <- ggplot() +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "black", linewidth = 0.4) +
+  geom_segment(
+    aes(x = 0.1, xend = 6.3, y = 6.9, yend = 6.9),
+    color = "black",
+    linewidth = 0.3
+  ) +
+  geom_errorbarh(
+    data = forest_data,
+    aes(xmin = plot_lower, xmax = upper, y = y_position),
+    height = 0,
+    linewidth = 0.6,
+    color = "black"
+  ) +
+  geom_point(
+    data = subset(forest_data, is_overall),
+    aes(x = hr, y = y_position),
+    shape = 23,
+    size = 3.4,
+    stroke = 0.5,
+    fill = "black",
+    color = "black"
+  ) +
+  geom_point(
+    data = subset(forest_data, !is_overall),
+    aes(x = hr, y = y_position),
+    shape = 22,
+    size = 3.1,
+    stroke = 0.5,
+    fill = "white",
+    color = "black"
+  ) +
+  geom_text(
+    data = forest_data,
+    aes(x = 6.05, y = y_position, label = hr_label),
+    hjust = 0,
+    size = 3.1,
+    color = "black"
+  ) +
+  annotate("text", x = 0.18, y = 0.15, label = "Favors RARP", size = 3.2, hjust = 0, color = "black") +
+  annotate("text", x = 2.2, y = 0.15, label = "Favors Non-RARP", size = 3.2, hjust = 0, color = "black") +
+  scale_x_log10(
+    limits = c(0.1, 6.5),
+    breaks = c(0.1, 0.25, 0.5, 1, 2, 5),
+    labels = c("0.1", "0.25", "0.5", "1", "2", "5")
+  ) +
+  scale_y_continuous(
+    breaks = forest_data$y_position,
+    labels = forest_data$category,
+    limits = c(0, 8.8)
+  ) +
+  coord_cartesian(clip = "off") +
+  labs(
+    title = "Adjusted Hazard Ratios for Urinary Adverse Events: Robotic vs. Non-Robotic Approach",
+    x = "Adjusted Hazard Ratio (95% CI)",
+    y = NULL
+  ) +
+  theme_classic(base_size = 11) +
+  theme(
+    panel.grid = element_blank(),
+    axis.line.y = element_blank(),
+    axis.ticks.y = element_blank(),
+    axis.text.y = element_text(color = "black", hjust = 0),
+    axis.text.x = element_text(color = "black"),
+    plot.title = element_text(face = "bold", hjust = 0.5, size = 10.5),
+    plot.margin = margin(10, 120, 30, 10)
   )
+
+dir.create("Visuals/New Visuals", showWarnings = FALSE, recursive = TRUE)
+ggsave(
+  filename = "Visuals/New Visuals/manuscript_uae_forest_gg.png",
+  plot = forest_plot,
+  width = 7,
+  height = 5,
+  units = "in",
+  dpi = 300
 )
 
 
@@ -1057,29 +2000,58 @@ kable(incidence_table,
   kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
   row_spec(0, bold = TRUE)  # Make headers bold
 
-# STEP 7: Generate KM curves for most significant categories
-# (Choose 1-2 categories with largest differences to visualize)
-# Re-use your existing create_km_plot function
-
-# Example for the category with the largest difference:
-# (This assumes bladder_outlet_obstruction is most significant - adjust as needed)
-significant_category <- "bladder_outlet_obstruction"
-sig_cat_surv_obj <- Surv(
-  time = prostate[[paste0(significant_category, "_survival_time_years")]],
-  event = prostate[[paste0(significant_category, "_adverse_event")]]
+# STEP 7: Generate category-specific time-to-event summaries and KM curves
+category_time_to_event_results <- lapply(names(uae_categories), build_category_time_to_event_summary)
+names(category_time_to_event_results) <- names(uae_categories)
+category_time_to_event_summary <- dplyr::bind_rows(
+  lapply(category_time_to_event_results, `[[`, "summary")
 )
-sig_cat_km_fit <- survfit(sig_cat_surv_obj ~ robot_assisted_rp, data = prostate)
 
-create_km_plot(
-  sig_cat_km_fit, 
-  prostate, 
-  line_types, 
-  colors, 
-  risk.table = TRUE, 
-  xlim = c(0, 10), 
-  ylim = c(0, 0.5),
-  title = paste0(category_labels[significant_category], " - Cumulative Incidence")
+category_time_to_event_output_dir <- file.path(getwd(), "category_time_to_event_outputs")
+category_km_plot_dir <- file.path(category_time_to_event_output_dir, "km_plots")
+dir.create(category_time_to_event_output_dir, showWarnings = FALSE, recursive = TRUE)
+dir.create(category_km_plot_dir, showWarnings = FALSE, recursive = TRUE)
+
+write.csv(
+  category_time_to_event_summary,
+  file.path(category_time_to_event_output_dir, "uae_category_time_to_event_summary.csv"),
+  row.names = FALSE
 )
+
+gt::gt(category_time_to_event_summary) %>%
+  gt::tab_header(title = "Category-Specific Time-to-Event Summary for Urinary Adverse Events") %>%
+  gt::gtsave(file.path(category_time_to_event_output_dir, "uae_category_time_to_event_summary.html"))
+
+category_km_plots <- list()
+for (category in names(uae_categories)) {
+  km_fit <- category_time_to_event_results[[category]]$km_fit
+  plot_ylim <- compute_km_ylim(km_fit)
+  km_plot <- create_km_plot(
+    km_fit,
+    prostate,
+    line_types,
+    colors,
+    break_y_by = compute_km_break_y(plot_ylim),
+    risk.table = TRUE,
+    xlim = c(0, 9),
+    ylim = plot_ylim,
+    title = paste0(category_labels[category], " - Cumulative Incidence")
+  )
+  category_km_plots[[category]] <- km_plot
+  
+  km_figure <- survminer::arrange_ggsurvplots(
+    list(km_plot),
+    print = FALSE
+  )
+  
+  ggplot2::ggsave(
+    filename = file.path(category_km_plot_dir, paste0(category, "_km_plot.png")),
+    plot = km_figure,
+    width = 11,
+    height = 7,
+    dpi = 300
+  )
+}
 
 table1 <- tbl_summary(
   data = prostate,
